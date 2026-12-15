@@ -1,0 +1,6 @@
+[build]
+# Prefer MinGW when MSVC link.exe is unavailable.
+target = "x86_64-pc-windows-gnu"
+
+[target.x86_64-pc-windows-gnu]
+linker = "gcc"
