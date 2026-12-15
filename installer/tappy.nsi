@@ -43,6 +43,8 @@ Section "Install"
   SetOutPath "$INSTDIR"
 
   File "..\src-tauri\target\x86_64-pc-windows-gnu\release\${APP_EXE}"
+  ; Required by Tauri / WebView2 (gnu builds do not embed this loader)
+  File "..\src-tauri\target\x86_64-pc-windows-gnu\release\WebView2Loader.dll"
   File "/oname=.env.example" "..\.env.example"
 
   ; Seed .env once if missing (use project defaults / current example)
@@ -72,6 +74,7 @@ SectionEnd
 
 Section "Uninstall"
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\.env"
   Delete "$INSTDIR\.env.example"
   Delete "$INSTDIR\icon.ico"
