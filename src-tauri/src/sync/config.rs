@@ -10,6 +10,9 @@ pub struct SyncConfig {
     pub enabled: bool,
     pub server_url: String,
     pub api_key: String,
+    /// Display name from web login. Empty when the key was pasted manually.
+    #[serde(default)]
+    pub username: String,
 }
 
 impl Default for SyncConfig {
@@ -18,6 +21,7 @@ impl Default for SyncConfig {
             enabled: false,
             server_url: config::api_base_url().to_string(),
             api_key: String::new(),
+            username: String::new(),
         }
     }
 }
@@ -56,5 +60,21 @@ impl SyncConfig {
         self.enabled
             && !self.normalized_base_url().is_empty()
             && !self.api_key.trim().is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SyncConfig;
+
+    #[test]
+    fn legacy_sync_json_without_username_keeps_api_key() {
+        let cfg: SyncConfig = serde_json::from_str(
+            r#"{"enabled":true,"serverUrl":"http://127.0.0.1:3847","apiKey":"tp_abc"}"#,
+        )
+        .unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.api_key, "tp_abc");
+        assert_eq!(cfg.username, "");
     }
 }

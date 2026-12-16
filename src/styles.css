@@ -120,6 +120,24 @@ input[type="text"]:focus {
   flex-shrink: 0;
 }
 
+.login-row {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.account {
+  min-height: 18px;
+  margin: 8px 0 14px;
+  font-size: 12px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.account.err {
+  color: var(--danger);
+}
+
 .actions {
   display: flex;
   gap: 8px;
@@ -152,6 +170,27 @@ button.ghost {
 
 button.ghost:hover {
   background: #dce1e8;
+}
+
+button:disabled,
+button:disabled:hover {
+  opacity: 0.55;
+  cursor: default;
+}
+
+button.primary:disabled,
+button.primary:disabled:hover {
+  background: var(--accent);
+}
+
+button.ghost:disabled,
+button.ghost:disabled:hover {
+  background: #e8ebf0;
+}
+
+input[type="text"]:disabled {
+  background: #f3f4f6;
+  color: var(--muted);
 }
 
 .toast {
@@ -196,4 +235,17 @@ button.ghost:hover {
 
 .status .err {
   color: var(--danger);
+}
+
+button.link {
+  background: transparent;
+  color: var(--accent);
+  padding: 0;
+  font-size: 13px;
+  text-align: left;
+}
+
+button.link:hover {
+  background: transparent;
+  text-decoration: underline;
 }

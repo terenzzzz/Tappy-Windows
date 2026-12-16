@@ -3,9 +3,10 @@ use crate::device;
 use crate::monitor::InputMonitor;
 use crate::store::KeyCountStore;
 use crate::sync::{CloudSync, SyncConfig};
+use crate::update_check::UpdateCheck;
 use std::sync::Arc;
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{TrayIcon, TrayIconBuilder},
     AppHandle, Emitter, Manager, Wry,
 };
@@ -21,8 +22,9 @@ impl TrayController {
         store: Arc<KeyCountStore>,
         monitor: Arc<InputMonitor>,
         cloud_sync: Arc<CloudSync>,
+        update_check: Arc<UpdateCheck>,
     ) -> Result<Self, String> {
-        let menu = build_menu(app, &store, &monitor, &cloud_sync)?;
+        let menu = build_menu(app, &store, &monitor, &cloud_sync, &update_check)?;
         let title = format_count(store.today_total());
 
         let tray = TrayIconBuilder::new()
@@ -31,11 +33,11 @@ impl TrayController {
             .menu(&menu)
             .show_menu_on_left_click(true)
             .on_menu_event({
-                let store = Arc::clone(&store);
                 let monitor = Arc::clone(&monitor);
                 let cloud_sync = Arc::clone(&cloud_sync);
+                let update_check = Arc::clone(&update_check);
                 move |app, event| {
-                    handle_menu_event(app, &event.id().0, &store, &monitor, &cloud_sync);
+                    handle_menu_event(app, &event.id().0, &monitor, &cloud_sync, &update_check);
                 }
             })
             .build(app)
@@ -51,13 +53,19 @@ impl TrayController {
         store: &Arc<KeyCountStore>,
         monitor: &Arc<InputMonitor>,
         cloud_sync: &Arc<CloudSync>,
+        update_check: &Arc<UpdateCheck>,
     ) {
         let title = format_count(store.today_total());
+        let tooltip = if update_check.is_applying() {
+            format!("Tappy — 今日 {title} 次 · 正在下载更新")
+        } else if let Some(update) = update_check.available() {
+            format!("Tappy — 今日 {title} 次 · 有新版本 {}", update.version)
+        } else {
+            format!("Tappy — 今日 {title} 次")
+        };
         let _ = self.tray.set_title(Some(&title));
-        let _ = self
-            .tray
-            .set_tooltip(Some(&format!("Tappy — 今日 {title} 次")));
-        if let Ok(menu) = build_menu(app, store, monitor, cloud_sync) {
+        let _ = self.tray.set_tooltip(Some(&tooltip));
+        if let Ok(menu) = build_menu(app, store, monitor, cloud_sync, update_check) {
             let _ = self.tray.set_menu(Some(menu));
         }
     }
@@ -80,6 +88,7 @@ fn build_menu(
     store: &Arc<KeyCountStore>,
     monitor: &Arc<InputMonitor>,
     cloud_sync: &Arc<CloudSync>,
+    update_check: &Arc<UpdateCheck>,
 ) -> Result<Menu<Wry>, String> {
     let menu = Menu::new(app).map_err(|e| e.to_string())?;
     let total = format_count(store.today_total());
@@ -89,6 +98,28 @@ fn build_menu(
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    if update_check.is_applying() {
+        let label = match update_check.progress_percent() {
+            Some(percent) => format!("正在下载新版本… {percent}%"),
+            None => "正在下载新版本…".into(),
+        };
+        menu.append(
+            &MenuItem::with_id(app, "open_update", label, false, None::<&str>)
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    } else if let Some(update) = update_check.available() {
+        let label = if update_check.apply_error().is_some() {
+            format!("有新版本 {}（安装失败，点击重试）", update.version)
+        } else {
+            format!("有新版本 {}（点击安装）", update.version)
+        };
+        menu.append(
+            &MenuItem::with_id(app, "open_update", label, true, None::<&str>)
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    }
     menu.append(&PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
 
@@ -169,7 +200,7 @@ fn build_menu(
     )
     .map_err(|e| e.to_string())?;
     menu.append(
-        &MenuItem::with_id(app, "sync_settings", "配置 API Key…", true, None::<&str>)
+        &MenuItem::with_id(app, "sync_settings", "云同步设置…", true, None::<&str>)
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
@@ -188,6 +219,18 @@ fn build_menu(
     menu.append(&PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     menu.append(
+        &CheckMenuItem::with_id(
+            app,
+            "toggle_autostart",
+            "开机自启",
+            true,
+            crate::autostart::is_enabled(),
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    menu.append(
         &MenuItem::with_id(app, "quit", "退出 Tappy", true, None::<&str>)
             .map_err(|e| e.to_string())?,
     )
@@ -199,9 +242,9 @@ fn build_menu(
 fn handle_menu_event(
     app: &AppHandle,
     id: &str,
-    store: &Arc<KeyCountStore>,
     monitor: &Arc<InputMonitor>,
     cloud_sync: &Arc<CloudSync>,
+    update_check: &Arc<UpdateCheck>,
 ) {
     match id {
         "toggle_pause" => {
@@ -242,12 +285,20 @@ fn handle_menu_event(
                 .opener()
                 .open_url(config::dashboard_url(), None::<&str>);
         }
+        "open_update" => {
+            if let Err(err) = update_check.begin_apply(app.clone()) {
+                eprintln!("Tappy update: {err}");
+            }
+        }
+        "toggle_autostart" => {
+            let next = !crate::autostart::is_enabled();
+            if let Err(err) = crate::autostart::set_enabled(next) {
+                eprintln!("Tappy autostart: {err}");
+            }
+            let _ = app.emit("tray-refresh", ());
+        }
         "quit" => {
-            store.flush();
-            cloud_sync.sync_now();
-            cloud_sync.stop();
-            monitor.stop();
-            app.exit(0);
+            crate::request_exit(app);
         }
         _ => {}
     }
