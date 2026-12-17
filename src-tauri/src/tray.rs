@@ -359,6 +359,18 @@ fn build_menu(
         .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    menu.append(
+        &CheckMenuItem::with_id(
+            app,
+            "toggle_admin",
+            "管理员模式（统计游戏内按键）",
+            true,
+            crate::elevation::admin_enabled() && crate::elevation::is_elevated(),
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     append_separator(app, &menu)?;
     menu.append(
         &MenuItem::with_id(app, "quit", "退出 Tappy", true, None::<&str>)
@@ -434,6 +446,24 @@ fn handle_menu_event(
             let next = !crate::autostart::is_enabled();
             if let Err(err) = crate::autostart::set_enabled(next) {
                 eprintln!("Tappy autostart: {err}");
+            }
+            let _ = app.emit("tray-refresh", ());
+        }
+        "toggle_admin" => {
+            let enable = !(crate::elevation::admin_enabled() && crate::elevation::is_elevated());
+            if let Err(err) = crate::elevation::set_admin_enabled(enable) {
+                eprintln!("Tappy admin mode: {err}");
+            } else if enable && !crate::elevation::is_elevated() {
+                // 弹 UAC，同意后新的管理员实例接手，当前实例退出。
+                if crate::elevation::relaunch_elevated() {
+                    crate::request_exit(app);
+                    return;
+                }
+                // 用户拒绝了 UAC：保持原状。
+                let _ = crate::elevation::set_admin_enabled(false);
+            } else {
+                // 已经是管理员：直接切换自启方式（开启时建任务，关闭时删任务并恢复 Run 项）。
+                crate::autostart::resync();
             }
             let _ = app.emit("tray-refresh", ());
         }

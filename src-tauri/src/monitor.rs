@@ -8,17 +8,28 @@ use std::thread;
 use std::time::Duration;
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::core::w;
+#[cfg(windows)]
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+#[cfg(windows)]
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
+};
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
-    KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    PostThreadMessageW, RegisterClassExW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    UnregisterClassW, HHOOK, HWND_MESSAGE, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_INPUT,
+    WNDCLASSEXW, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_XBUTTONDOWN,
 };
 
 pub type StateCallback = Arc<dyn Fn() + Send + Sync>;
@@ -109,16 +120,10 @@ impl InputMonitor {
                 wheel_remainder: 0,
             });
 
-            let keyboard = unsafe {
-                SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(low_level_keyboard_proc),
-                    HINSTANCE::default(),
-                    0,
-                )
-            };
-            let keyboard = match keyboard {
-                Ok(hook) => hook,
+            // 键盘使用 Raw Input（而不是 WH_KEYBOARD_LL）：低级键盘钩子在游戏里容易被
+            // 系统因超时静默摘除，或被反作弊 / 管理员权限游戏拦截；Raw Input 不受影响。
+            let keyboard_window = match create_raw_keyboard_window() {
+                Ok(hwnd) => hwnd,
                 Err(err) => {
                     monitor.fail_start(format!("无法创建按键监听: {err}"));
                     return;
@@ -136,7 +141,7 @@ impl InputMonitor {
             let mouse = match mouse {
                 Ok(hook) => hook,
                 Err(err) => {
-                    let _ = unsafe { UnhookWindowsHookEx(keyboard) };
+                    destroy_raw_keyboard_window(keyboard_window);
                     monitor.fail_start(format!("无法创建鼠标监听: {err}"));
                     return;
                 }
@@ -167,9 +172,13 @@ impl InputMonitor {
                 if result.0 == 0 || result.0 == -1 {
                     break;
                 }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
 
-            let _ = unsafe { UnhookWindowsHookEx(keyboard) };
+            destroy_raw_keyboard_window(keyboard_window);
             let _ = unsafe { UnhookWindowsHookEx(mouse) };
             monitor.stop_flag.store(true, Ordering::SeqCst);
             let _ = flusher.join();
@@ -248,53 +257,180 @@ struct HookState {
 static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
 
 #[cfg(windows)]
-unsafe extern "system" fn low_level_keyboard_proc(
-    code: i32,
+#[cfg(windows)]
+const RAW_KEY_BREAK: u16 = 0x01;
+#[cfg(windows)]
+const RAW_KEY_E0: u16 = 0x02;
+
+#[cfg(windows)]
+fn create_raw_keyboard_window() -> Result<HWND, String> {
+    unsafe {
+        let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(raw_keyboard_wnd_proc),
+            hInstance: instance.into(),
+            lpszClassName: w!("TappyRawKeyboardSink"),
+            ..Default::default()
+        };
+        // 重复注册（重新开始统计）会返回 0，窗口类已存在时直接复用即可。
+        RegisterClassExW(&class);
+
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            w!("TappyRawKeyboardSink"),
+            w!("Tappy Keyboard"),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            instance,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // Generic desktop
+            usUsage: 0x06,     // Keyboard
+            dwFlags: RIDEV_INPUTSINK, // 即使游戏在前台也能收到
+            hwndTarget: hwnd,
+        };
+        if let Err(e) = RegisterRawInputDevices(
+            &[device],
+            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+        ) {
+            let _ = DestroyWindow(hwnd);
+            return Err(e.to_string());
+        }
+        Ok(hwnd)
+    }
+}
+
+#[cfg(windows)]
+fn destroy_raw_keyboard_window(hwnd: HWND) {
+    unsafe {
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
+            dwFlags: windows::Win32::UI::Input::RIDEV_REMOVE,
+            hwndTarget: HWND::default(),
+        };
+        let _ = RegisterRawInputDevices(
+            &[device],
+            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+        );
+        let _ = DestroyWindow(hwnd);
+        if let Ok(instance) = GetModuleHandleW(None) {
+            let _ = UnregisterClassW(w!("TappyRawKeyboardSink"), instance);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn raw_keyboard_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 {
-        let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let vk = info.vkCode as i32;
-        let msg = wparam.0 as u32;
+    if msg == WM_INPUT {
+        handle_raw_input(HRAWINPUT(lparam.0 as _));
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
 
-        let record = {
-            let mut guard = HOOK_STATE.lock();
-            if let Some(state) = guard.as_mut() {
-                match msg {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => {
-                        let is_repeat = state.pressed.contains(&vk);
-                        state.pressed.insert(vk);
-                        if !is_repeat && !state.monitor.is_paused() {
-                            Some((Arc::clone(&state.monitor.store), vk))
-                        } else {
-                            None
-                        }
-                    }
-                    WM_KEYUP | WM_SYSKEYUP => {
-                        state.pressed.remove(&vk);
-                        None
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        };
-
-        if let Some((store, vk)) = record {
-            store.record(vk);
-            let ctrl = key_down(VK_CONTROL.0 as i32);
-            let alt = key_down(VK_MENU.0 as i32);
-            let shift = key_down(VK_SHIFT.0 as i32);
-            let win = key_down(VK_LWIN.0 as i32) || key_down(VK_RWIN.0 as i32);
-            if let Some((id, name)) = key_names::combo(ctrl, alt, shift, win, vk) {
-                store.record_combo(id, name);
-            }
-        }
+#[cfg(windows)]
+unsafe fn handle_raw_input(handle: HRAWINPUT) {
+    let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let copied = GetRawInputData(
+        handle,
+        RID_INPUT,
+        Some(raw.as_mut_ptr() as *mut _),
+        &mut size,
+        std::mem::size_of::<RAWINPUTHEADER>() as u32,
+    );
+    if copied == u32::MAX || copied == 0 {
+        return;
+    }
+    let raw = raw.assume_init();
+    if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return;
     }
 
-    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+    let kb = raw.data.keyboard;
+    let vkey = kb.VKey as i32;
+    // 0xFF 是特殊/伪造事件；E0+0x2A 是小键盘/方向键产生的伪 Shift。
+    if vkey == 0xFF || (kb.MakeCode == 0x2A && kb.Flags & RAW_KEY_E0 != 0) {
+        return;
+    }
+
+    // Raw Input 对 Shift / Ctrl / Alt 只给通用 VK，这里还原成左右键，和原来的统计口径一致。
+    let extended = kb.Flags & RAW_KEY_E0 != 0;
+    let vk = match vkey {
+        0x10 => {
+            let mapped = MapVirtualKeyW(kb.MakeCode as u32, MAPVK_VSC_TO_VK_EX) as i32;
+            if mapped == 0xA0 || mapped == 0xA1 {
+                mapped
+            } else {
+                0xA0
+            }
+        }
+        0x11 => {
+            if extended {
+                0xA3
+            } else {
+                0xA2
+            }
+        }
+        0x12 => {
+            if extended {
+                0xA5
+            } else {
+                0xA4
+            }
+        }
+        other => other,
+    };
+
+    handle_key(vk, kb.Flags & RAW_KEY_BREAK == 0);
+}
+
+#[cfg(windows)]
+fn handle_key(vk: i32, is_down: bool) {
+    let record = {
+        let mut guard = HOOK_STATE.lock();
+        if let Some(state) = guard.as_mut() {
+            if is_down {
+                let is_repeat = state.pressed.contains(&vk);
+                state.pressed.insert(vk);
+                if !is_repeat && !state.monitor.is_paused() {
+                    Some((Arc::clone(&state.monitor.store), vk))
+                } else {
+                    None
+                }
+            } else {
+                state.pressed.remove(&vk);
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((store, vk)) = record {
+        store.record(vk);
+        let ctrl = key_down(VK_CONTROL.0 as i32);
+        let alt = key_down(VK_MENU.0 as i32);
+        let shift = key_down(VK_SHIFT.0 as i32);
+        let win = key_down(VK_LWIN.0 as i32) || key_down(VK_RWIN.0 as i32);
+        if let Some((id, name)) = key_names::combo(ctrl, alt, shift, win, vk) {
+            store.record_combo(id, name);
+        }
+    }
 }
 
 #[cfg(windows)]

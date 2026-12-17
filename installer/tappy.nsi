@@ -3,7 +3,7 @@ Unicode true
 ManifestDPIAware true
 
 !define APP_NAME "Tappy"
-!define APP_VERSION "1.1.3"
+!define APP_VERSION "1.1.5"
 !define APP_PUBLISHER "Tappy"
 !define APP_EXE "tappy.exe"
 !define APP_ID "com.tappy.windows"
@@ -69,7 +69,8 @@ Section "Install"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "DisplayVersion" "${APP_VERSION}"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "NoRepair" 1
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}" "$\"$INSTDIR\${APP_EXE}$\""
+  ; Autostart is managed by the app itself (HKCU Run normally, a scheduled task in
+  ; admin mode), so the installer no longer writes the Run key.
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico"
@@ -94,4 +95,7 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
   DeleteRegKey HKCU "Software\${APP_ID}"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
+  ; Admin-mode logon task (may fail without elevation; ignored)
+  nsExec::Exec 'schtasks /Delete /TN "${APP_NAME}" /F'
+  Pop $0
 SectionEnd

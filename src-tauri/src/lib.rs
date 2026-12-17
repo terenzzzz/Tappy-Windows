@@ -1,4 +1,5 @@
 mod autostart;
+mod elevation;
 mod commands;
 mod config;
 mod device;
@@ -90,6 +91,10 @@ pub fn request_exit(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 开启了管理员模式但当前不是管理员：交给管理员实例，本进程退出。
+    if elevation::handoff_if_needed() {
+        return;
+    }
     if !autostart::acquire_single_instance() {
         eprintln!("Tappy: already running");
         return;

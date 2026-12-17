@@ -418,21 +418,43 @@ fn install_paths() -> Result<(PathBuf, PathBuf), String> {
 
 fn launch_silent_install(installer: &Path, install_dir: &Path, relaunch: &Path) -> Result<(), String> {
     let command = powershell_apply_command(installer, install_dir, relaunch);
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &command])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    #[cfg(windows)]
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    #[cfg(windows)]
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    let build = |breakaway: bool| {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &command])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+            if breakaway {
+                flags |= CREATE_BREAKAWAY_FROM_JOB;
+            }
+            cmd.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        let _ = breakaway;
+        cmd
+    };
+
+    // 优先脱离当前 Job，这样本进程退出后安装脚本不会被一起带走。
+    // 但由计划任务（管理员模式开机自启）拉起时，所在 Job 不允许脱离，
+    // 带 BREAKAWAY 会直接报“拒绝访问”，这时去掉该标志再启动即可。
+    match build(true).spawn() {
+        Ok(_) => Ok(()),
+        Err(_) => build(false)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法启动安装程序：{e}")),
     }
-    cmd.spawn().map_err(|e| format!("无法启动安装程序：{e}"))?;
-    Ok(())
 }
 
 fn powershell_apply_command(installer: &Path, install_dir: &Path, relaunch: &Path) -> String {

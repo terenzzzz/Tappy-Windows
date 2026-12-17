@@ -14,6 +14,10 @@ struct Preference {
 }
 
 pub fn is_enabled() -> bool {
+    // 管理员模式下自启由计划任务负责，登记表里没有 Run 项。
+    if crate::elevation::admin_enabled() {
+        return load_preference().unwrap_or(true);
+    }
     match stored_command() {
         Ok(Some(value)) => !value.trim().is_empty(),
         _ => false,
@@ -22,7 +26,7 @@ pub fn is_enabled() -> bool {
 
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
     save_preference(enabled)?;
-    write_registry(enabled)
+    sync(enabled)
 }
 
 /// First launch (or missing preference) turns autostart on. An explicit off stays off.
@@ -31,7 +35,32 @@ pub fn apply_default() {
     if load_preference().is_none() {
         let _ = save_preference(true);
     }
-    let _ = write_registry(enabled);
+    let _ = sync(enabled);
+}
+
+/// 按当前偏好重新同步自启方式（普通模式用 HKCU Run，管理员模式用计划任务）。
+pub fn resync() {
+    let _ = sync(load_preference().unwrap_or(true));
+}
+
+fn sync(enabled: bool) -> Result<(), String> {
+    if crate::elevation::admin_enabled() {
+        // 管理员模式：只靠计划任务，去掉 Run 项，避免登录时再弹 UAC。
+        write_registry(false)?;
+        if crate::elevation::is_elevated() {
+            if enabled {
+                crate::elevation::create_task()?;
+            } else {
+                crate::elevation::delete_task();
+            }
+        }
+        Ok(())
+    } else {
+        if crate::elevation::is_elevated() {
+            crate::elevation::delete_task();
+        }
+        write_registry(enabled)
+    }
 }
 
 fn write_registry(enabled: bool) -> Result<(), String> {
@@ -126,20 +155,39 @@ pub fn acquire_single_instance() -> bool {
 
     static INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
 
-    unsafe {
-        match CreateMutexW(None, true, w!("Local\\com.tappy.windows")) {
-            Ok(handle) => {
-                if GetLastError() == ERROR_ALREADY_EXISTS {
-                    let _ = CloseHandle(handle);
-                    false
-                } else {
-                    INSTANCE_MUTEX.store(handle.0 as isize, Ordering::SeqCst);
-                    true
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    // 从普通权限切到管理员权限（或反过来）时，旧实例还在退出中，等它释放互斥体。
+    let handoff = std::env::args().any(|arg| arg == crate::elevation::ELEVATED_ARG);
+    let attempts = if handoff { 60 } else { 1 };
+
+    for attempt in 0..attempts {
+        let acquired = unsafe {
+            match CreateMutexW(None, true, w!("Local\\com.tappy.windows")) {
+                Ok(handle) => {
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        let _ = CloseHandle(handle);
+                        false
+                    } else {
+                        INSTANCE_MUTEX.store(handle.0 as isize, Ordering::SeqCst);
+                        return true;
+                    }
+                }
+                // 管理员实例创建的互斥体，普通权限进程打不开，同样说明已有实例在运行。
+                Err(err) => {
+                    if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                        false
+                    } else {
+                        return true;
+                    }
                 }
             }
-            Err(_) => true,
+        };
+        if !acquired && attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    false
 }
 
 #[cfg(not(windows))]
