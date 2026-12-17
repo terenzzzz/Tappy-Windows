@@ -10,12 +10,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use url::Url;
 
-const FIRST_DELAY: Duration = Duration::from_secs(5);
-const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const FIRST_DELAY: Duration = Duration::from_secs(8);
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
 
 pub type StateCallback = Arc<dyn Fn() + Send + Sync>;
@@ -33,9 +33,13 @@ pub struct UpdateCheck {
     on_state_change: Mutex<Option<StateCallback>>,
     stop_flag: Arc<AtomicBool>,
     applying: AtomicBool,
+    installing: AtomicBool,
     received: AtomicU64,
     total: Mutex<Option<u64>>,
     apply_error: Mutex<Option<String>>,
+    /// Last reported percent. `-1` means nothing yet, `-2` means indeterminate.
+    last_reported: Mutex<i16>,
+    last_progress_at: Mutex<Option<Instant>>,
 }
 
 impl UpdateCheck {
@@ -46,14 +50,27 @@ impl UpdateCheck {
             on_state_change: Mutex::new(None),
             stop_flag: Arc::new(AtomicBool::new(false)),
             applying: AtomicBool::new(false),
+            installing: AtomicBool::new(false),
             received: AtomicU64::new(0),
             total: Mutex::new(None),
             apply_error: Mutex::new(None),
+            last_reported: Mutex::new(-1),
+            last_progress_at: Mutex::new(None),
         })
     }
 
     pub fn set_current_version(&self, version: impl Into<String>) {
         *self.current.lock() = version.into();
+    }
+
+    pub fn current_version(&self) -> String {
+        let version = self.current.lock().clone();
+        let version = version.trim();
+        if version.is_empty() {
+            env!("CARGO_PKG_VERSION").to_string()
+        } else {
+            version.to_string()
+        }
     }
 
     pub fn set_on_state_change(&self, cb: StateCallback) {
@@ -66,6 +83,18 @@ impl UpdateCheck {
 
     pub fn is_applying(&self) -> bool {
         self.applying.load(Ordering::SeqCst)
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.is_applying() && !self.is_installing()
+    }
+
+    pub fn is_installing(&self) -> bool {
+        self.installing.load(Ordering::SeqCst)
+    }
+
+    pub fn ui_version(&self) -> Option<String> {
+        self.available().map(|item| item.version)
     }
 
     pub fn progress_percent(&self) -> Option<u8> {
@@ -102,49 +131,76 @@ impl UpdateCheck {
         if self.applying.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.installing.store(false, Ordering::SeqCst);
         self.received.store(0, Ordering::Relaxed);
         *self.total.lock() = None;
         *self.apply_error.lock() = None;
-        self.notify();
-        let _ = app.emit("update-progress", ());
+        *self.last_reported.lock() = -1;
+        *self.last_progress_at.lock() = None;
+        self.publish(&app);
 
         let this = Arc::clone(self);
+        let user_agent = user_agent(&self.current.lock());
         thread::spawn(move || {
-            match download_installer(&update, |received, total| {
-                this.received.store(received, Ordering::Relaxed);
-                *this.total.lock() = total;
-                let _ = app.emit("update-progress", ());
+            match download_installer(&update, &user_agent, |received, total| {
+                this.note_progress(&app, received, total);
             }) {
                 Ok(installer) => {
                     let (install_dir, relaunch) = match install_paths() {
                         Ok(paths) => paths,
                         Err(err) => {
-                            this.fail(err);
-                            let _ = app.emit("update-progress", ());
+                            this.fail(&app, err);
                             return;
                         }
                     };
+                    this.installing.store(true, Ordering::SeqCst);
+                    this.publish(&app);
                     if let Err(err) = launch_silent_install(&installer, &install_dir, &relaunch) {
-                        this.fail(err);
-                        let _ = app.emit("update-progress", ());
+                        this.fail(&app, err);
                         return;
                     }
                     crate::request_exit(&app);
                 }
-                Err(err) => {
-                    this.fail(err);
-                    let _ = app.emit("update-progress", ());
-                }
+                Err(err) => this.fail(&app, err),
             }
         });
         Ok(())
     }
 
-    fn fail(&self, err: String) {
+    fn fail(&self, app: &AppHandle, err: String) {
         eprintln!("Tappy update: {err}");
         *self.apply_error.lock() = Some(err);
+        self.installing.store(false, Ordering::SeqCst);
         self.applying.store(false, Ordering::SeqCst);
+        self.publish(app);
+    }
+
+    fn note_progress(&self, app: &AppHandle, received: u64, total: Option<u64>) {
+        self.received.store(received, Ordering::Relaxed);
+        *self.total.lock() = total;
+        let percent = download_percent(received, total);
+        let now = Instant::now();
+        let elapsed = self
+            .last_progress_at
+            .lock()
+            .map(|at| now.duration_since(at).as_millis())
+            .unwrap_or(u128::MAX);
+        let mut last = self.last_reported.lock();
+        if !should_report_progress(*last, percent, elapsed) {
+            return;
+        }
+        *last = match percent {
+            Some(value) => value as i16,
+            None => -2,
+        };
+        drop(last);
+        *self.last_progress_at.lock() = Some(now);
+        self.publish(app);
+    }
+
+    fn publish(&self, app: &AppHandle) {
         self.notify();
+        let _ = app.emit("update-progress", ());
     }
 
     fn check_now(&self) {
@@ -155,7 +211,7 @@ impl UpdateCheck {
         if current.trim().is_empty() {
             return;
         }
-        match fetch_release() {
+        match fetch_release(&current) {
             Ok(Fetch::None) => self.set_available(None),
             Ok(Fetch::Release(release)) => {
                 if is_newer_version(&release.version, &current) && is_public_http_url(&release.url)
@@ -170,6 +226,7 @@ impl UpdateCheck {
                 }
             }
             Err(err) => {
+                // Keep a previously discovered update so a transient failure does not hide it.
                 eprintln!("Tappy update check: {err}");
             }
         }
@@ -210,14 +267,18 @@ struct ReleasePayload {
     notes: String,
 }
 
-fn fetch_release() -> Result<Fetch, String> {
+fn fetch_release(version: &str) -> Result<Fetch, String> {
     let base = config::api_base_url().trim_end_matches('/');
     let url = format!("{base}/api/v1/releases/latest?platform=windows");
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client.get(&url).send().map_err(|e| e.to_string())?;
+    let response = client
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, user_agent(version))
+        .send()
+        .map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
     if status == 404 {
         return Ok(Fetch::None);
@@ -274,17 +335,25 @@ fn looks_like_pe(bytes: &[u8]) -> bool {
     bytes.starts_with(b"MZ")
 }
 
+fn user_agent(version: &str) -> String {
+    let version = version.trim();
+    let version = if version.is_empty() { "0" } else { version };
+    format!("Tappy/{version} (Windows)")
+}
+
 fn download_installer(
     update: &AvailableUpdate,
+    user_agent: &str,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(5 * 60))
+        .timeout(Duration::from_secs(10 * 60))
         .build()
         .map_err(|e| format!("无法下载更新：{e}"))?;
     let mut response = client
         .get(&update.url)
+        .header(reqwest::header::USER_AGENT, user_agent)
         .send()
         .map_err(|e| format!("无法下载更新：{e}"))?;
     let status = response.status().as_u16();
@@ -373,9 +442,21 @@ fn powershell_apply_command(installer: &Path, install_dir: &Path, relaunch: &Pat
         .to_string_lossy()
         .trim_end_matches(['\\', '/'])
         .replace('\'', "''");
+    let pid = std::process::id();
+    // Wait until this process has actually exited so NSIS can replace the locked exe.
     format!(
-        "Start-Sleep -Seconds 2; Start-Process -FilePath {installer} -ArgumentList '/S','/D={dir}' -Wait; Start-Process -FilePath {relaunch}"
+        "$targetPid = {pid}; $deadline = (Get-Date).AddSeconds(30); while ((Get-Process -Id $targetPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 100 }}; Start-Sleep -Milliseconds 200; Start-Process -FilePath {installer} -ArgumentList '/S','/D={dir}' -Wait; Start-Process -FilePath {relaunch}"
     )
+}
+
+/// Report the first sample, completion, each 1% step, or at least every 250ms.
+pub(crate) fn should_report_progress(last: i16, next: Option<u8>, elapsed_ms: u128) -> bool {
+    match next {
+        Some(percent) => {
+            last < 0 || percent == 100 || percent as i16 - last >= 1 || elapsed_ms >= 250
+        }
+        None => last != -2,
+    }
 }
 
 fn ps_quote(value: &str) -> String {
@@ -425,7 +506,23 @@ mod tests {
         let command = powershell_apply_command(installer, dir, &relaunch);
         assert!(command.contains("/S"));
         assert!(command.contains(r"/D=C:\Users\Jane Doe\AppData\Local\Programs\Tappy"));
-        assert!(command.contains("Start-Sleep -Seconds 2"));
+        assert!(command.contains(&format!("$targetPid = {}", std::process::id())));
+        assert!(command.contains("Get-Process -Id $targetPid"));
+        assert!(command.contains("AddSeconds(30)"));
+        assert!(command.contains("Start-Sleep -Milliseconds 200"));
+        assert!(!command.contains("Start-Sleep -Seconds 2"));
         assert!(command.contains(r"'C:\Temp\Tappy_1.1.0_x64-setup.exe'"));
+    }
+
+    #[test]
+    fn progress_reports_are_throttled() {
+        assert!(should_report_progress(-1, Some(0), 0));
+        assert!(!should_report_progress(0, Some(0), 100));
+        assert!(should_report_progress(0, Some(0), 250));
+        assert!(should_report_progress(10, Some(11), 0));
+        assert!(should_report_progress(99, Some(100), 0));
+        assert!(should_report_progress(-1, None, 0));
+        assert!(!should_report_progress(-2, None, 1_000));
+        assert!(should_report_progress(-2, Some(3), 0));
     }
 }

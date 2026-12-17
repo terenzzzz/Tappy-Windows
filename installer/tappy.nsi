@@ -3,7 +3,7 @@ Unicode true
 ManifestDPIAware true
 
 !define APP_NAME "Tappy"
-!define APP_VERSION "1.0.0"
+!define APP_VERSION "1.1.3"
 !define APP_PUBLISHER "Tappy"
 !define APP_EXE "tappy.exe"
 !define APP_ID "com.tappy.windows"
@@ -44,9 +44,11 @@ Section "Install"
   Sleep 1000
   SetOutPath "$INSTDIR"
 
-  File "..\src-tauri\target\x86_64-pc-windows-gnu\release\${APP_EXE}"
-  ; Required by Tauri / WebView2 (gnu builds do not embed this loader)
-  File "..\src-tauri\target\x86_64-pc-windows-gnu\release\WebView2Loader.dll"
+  File "..\src-tauri\target\release\${APP_EXE}"
+  ; GNU builds ship this loader beside the exe. MSVC builds embed it.
+  !if /FileExists "..\src-tauri\target\release\WebView2Loader.dll"
+    File "..\src-tauri\target\release\WebView2Loader.dll"
+  !endif
   File "/oname=.env.example" "..\.env.example"
 
   ; Seed .env once if missing (use project defaults / current example)

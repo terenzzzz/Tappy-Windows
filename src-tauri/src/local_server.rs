@@ -154,6 +154,37 @@ impl LocalServer {
             });
         }
 
+        if path == "/api/mouse" {
+            let day = q("day").unwrap_or(today);
+            let mut payload = self.store.mouse_stats(&day).to_api_json();
+            payload["day"] = json!(day);
+            return payload;
+        }
+
+        if path == "/api/mouse/history" {
+            let to = q("to").unwrap_or_else(|| today.clone());
+            let from = q("from").unwrap_or_else(|| KeyCountStore::date_offset(&to, -29));
+            let rows = self.store.mouse_history(&from, &to);
+            return json!({
+                "from": from,
+                "to": to,
+                "days": rows.iter().map(|(day, stats)| json!({
+                    "day": day,
+                    "clicks": stats.clicks_total(),
+                    "clicksLeft": stats.clicks_left,
+                    "clicksRight": stats.clicks_right,
+                    "clicksMiddle": stats.clicks_middle,
+                    "clicksForward": stats.clicks_forward,
+                    "clicksBack": stats.clicks_back,
+                    "clicksOther": stats.clicks_other,
+                    "scroll": stats.scroll_total(),
+                    "scrollUp": stats.scroll_up,
+                    "scrollDown": stats.scroll_down,
+                    "distancePx": stats.distance_px
+                })).collect::<Vec<_>>()
+            });
+        }
+
         if let Some(rest) = path.strip_prefix("/api/key/") {
             if let Some(code_str) = rest.strip_suffix("/history") {
                 if let Ok(key_code) = code_str.parse::<i32>() {
@@ -173,13 +204,17 @@ impl LocalServer {
         }
 
         if path == "/api/health" || path == "/api/status" {
+            let today_total = self.store.snapshot_today_total();
             let mut payload = json!({
                 "ok": true,
                 "day": today,
                 "accessibilityTrusted": true,
                 "monitoring": self.monitor.is_running(),
                 "paused": self.monitor.is_paused(),
-                "todayTotal": self.store.snapshot_today_total(),
+                "todayTotal": today_total,
+                "todayMouseClicks": self.store.today_mouse_clicks(),
+                "todayMouseScroll": self.store.today_mouse_scroll(),
+                "todayMouseDistancePx": self.store.today_mouse_distance_px(),
                 "deviceId": device::device_id(),
                 "deviceName": device::device_name()
             });

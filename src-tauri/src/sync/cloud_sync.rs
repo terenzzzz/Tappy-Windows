@@ -80,14 +80,15 @@ impl CloudSync {
         let day = KeyCountStore::today_string();
         let keys = self.store.counts(&day);
         let combos = self.store.combo_counts(&day);
-        if keys.is_empty() && combos.is_empty() {
+        let mouse = self.store.mouse_stats(&day);
+        if keys.is_empty() && combos.is_empty() && !mouse.has_activity() {
             *self.last_error.lock() = None;
             self.notify();
             return;
         }
 
         let url = format!("{}/api/v1/heartbeats", config.normalized_base_url());
-        let payload = json!({
+        let mut payload = json!({
             "day": day,
             "client": config::client_id(),
             "platform": "windows",
@@ -104,6 +105,9 @@ impl CloudSync {
                 "count": count
             })).collect::<Vec<_>>(),
         });
+        if mouse.has_activity() {
+            payload["mouse"] = mouse.to_heartbeat_json();
+        }
 
         let client = match reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -138,7 +142,13 @@ impl CloudSync {
                     *self.last_sync_at.lock() = Some(now_secs());
                     self.last_synced_count
                         .store(keys.len() as i64, Ordering::Relaxed);
-                    eprintln!("Tappy synced {} keys for {}", keys.len(), day);
+                    eprintln!(
+                        "Tappy synced {} keys, {} combos, mouse={} for {}",
+                        keys.len(),
+                        combos.len(),
+                        if mouse.has_activity() { "yes" } else { "no" },
+                        day
+                    );
                 }
             }
             Err(e) => {

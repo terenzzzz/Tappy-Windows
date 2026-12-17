@@ -20,6 +20,9 @@ type LoginSuccess = {
 
 type AppStatus = {
   todayTotal: number;
+  todayMouseClicks: number;
+  todayMouseScroll: number;
+  todayMouseDistancePx: number;
   monitoring: boolean;
   paused: boolean;
   syncEnabled: boolean;
@@ -30,6 +33,7 @@ type AppStatus = {
   updateVersion: string | null;
   updateNotes: string | null;
   updateApplying: boolean;
+  updateInstalling: boolean;
   updateProgress: number | null;
   updateError: string | null;
 };
@@ -39,7 +43,7 @@ const app = document.querySelector<HTMLDivElement>("#app")!;
 app.innerHTML = `
   <div class="panel">
     <h1>云同步设置</h1>
-    <p class="lead">可通过网页登录自动获取 API Key，或手动粘贴。仅上传按键次数，不上传输入内容。</p>
+    <p class="lead">可通过网页登录自动获取 API Key，或手动粘贴。仅上传按键与鼠标的聚合计数，不上传输入内容或光标坐标。</p>
 
     <label class="row">
       <input id="enabled" type="checkbox" />
@@ -155,7 +159,10 @@ async function loadStatus() {
       : "未启用";
   const monitor = s.monitoring ? (s.paused ? "已暂停" : "运行中") : "未启动";
   let updateLine = "";
-  if (s.updateApplying) {
+  if (s.updateInstalling) {
+    const version = s.updateVersion ? ` ${escapeHtml(s.updateVersion)}` : "";
+    updateLine = `<span class="k">更新</span><span class="v">正在安装${version}…</span>`;
+  } else if (s.updateApplying) {
     const progress =
       s.updateProgress == null ? "正在下载…" : `正在下载 ${s.updateProgress}%`;
     updateLine = `<span class="k">更新</span><span class="v">${progress}</span>`;
@@ -164,12 +171,14 @@ async function loadStatus() {
       ? `${escapeHtml(s.updateVersion)} 安装失败，点击重试`
       : `${escapeHtml(s.updateVersion)}，点击安装`;
     const title = escapeHtml(s.updateError || s.updateNotes || "");
-    updateLine = `<span class="k">更新</span><span class="v"><button class="link" id="openUpdate" type="button" title="${title}">${label}</button></span>`;
+    updateLine = `<span class="k">更新</span><span class="v"><button class="link danger" id="openUpdate" type="button" title="${title}">${label}</button></span>`;
   }
 
   statusEl.innerHTML = `
     <div class="status-grid">
       <span class="k">今日按键</span><span class="v"><strong>${s.todayTotal.toLocaleString()}</strong></span>
+      <span class="k">今日鼠标</span><span class="v"><strong>${s.todayMouseClicks.toLocaleString()}</strong> 击 · 滚轮 ${s.todayMouseScroll.toLocaleString()}</span>
+      <span class="k">移动距离</span><span class="v">${s.todayMouseDistancePx.toLocaleString()} px</span>
       <span class="k">监听</span><span class="v">${monitor}</span>
       <span class="k">本地 API</span><span class="v">127.0.0.1:${s.localApiPort}</span>
       <span class="k">云同步</span><span class="v">${syncLine}</span>

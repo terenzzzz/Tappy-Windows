@@ -16,7 +16,7 @@ impl Default for AppConfig {
         Self {
             dashboard_url: "http://127.0.0.1:5173".into(),
             api_base_url: "http://127.0.0.1:3847".into(),
-            client_id: "windows/1.0.0".into(),
+            client_id: "windows/1.1.3".into(),
             local_api_port: 19283,
         }
     }
@@ -31,7 +31,7 @@ pub fn load() -> &'static AppConfig {
         AppConfig {
             dashboard_url: env_string("DASHBOARD_URL", "http://127.0.0.1:5173"),
             api_base_url: env_string("API_BASE_URL", "http://127.0.0.1:3847"),
-            client_id: env_string("CLIENT_ID", "windows/1.0.0"),
+            client_id: env_string("CLIENT_ID", "windows/1.1.3"),
             local_api_port: env_u16("LOCAL_API_PORT", 19283),
         }
     })

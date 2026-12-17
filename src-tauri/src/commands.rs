@@ -4,7 +4,7 @@ use crate::sync::SyncConfig;
 use crate::AppState;
 use serde::Serialize;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +23,9 @@ pub struct SyncConfigDto {
 #[serde(rename_all = "camelCase")]
 pub struct AppStatusDto {
     pub today_total: i64,
+    pub today_mouse_clicks: i64,
+    pub today_mouse_scroll: i64,
+    pub today_mouse_distance_px: i64,
     pub monitoring: bool,
     pub paused: bool,
     pub sync_enabled: bool,
@@ -33,6 +36,7 @@ pub struct AppStatusDto {
     pub update_version: Option<String>,
     pub update_notes: Option<String>,
     pub update_applying: bool,
+    pub update_installing: bool,
     pub update_progress: Option<u8>,
     pub update_error: Option<String>,
 }
@@ -92,6 +96,9 @@ pub fn get_app_status(state: State<'_, AppState>) -> AppStatusDto {
     });
     AppStatusDto {
         today_total: state.store.today_total(),
+        today_mouse_clicks: state.store.today_mouse_clicks(),
+        today_mouse_scroll: state.store.today_mouse_scroll(),
+        today_mouse_distance_px: state.store.today_mouse_distance_px(),
         monitoring: state.monitor.is_running(),
         paused: state.monitor.is_paused(),
         sync_enabled: cfg.enabled,
@@ -101,7 +108,8 @@ pub fn get_app_status(state: State<'_, AppState>) -> AppStatusDto {
         device_id: device::device_id().to_string(),
         update_version: update.as_ref().map(|item| item.version.clone()),
         update_notes,
-        update_applying: state.update_check.is_applying(),
+        update_applying: state.update_check.is_downloading(),
+        update_installing: state.update_check.is_installing(),
         update_progress: state.update_check.progress_percent(),
         update_error: state.update_check.apply_error(),
     }
@@ -110,9 +118,7 @@ pub fn get_app_status(state: State<'_, AppState>) -> AppStatusDto {
 #[tauri::command]
 pub fn hide_settings_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.client_auth.cancel();
-    if let Some(window) = app.get_webview_window("main") {
-        window.hide().map_err(|e| e.to_string())?;
-    }
+    crate::hide_main_window(&app);
     Ok(())
 }
 

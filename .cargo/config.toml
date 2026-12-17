@@ -1,6 +1,5 @@
-[build]
-# Prefer MinGW when MSVC link.exe is unavailable.
-target = "x86_64-pc-windows-gnu"
+# Use the host MSVC toolchain. Forcing x86_64-pc-windows-gnu fails at link time:
+# a PE DLL can export at most 65535 symbols, and this crate exports more than that.
 
 [target.x86_64-pc-windows-gnu]
 linker = "gcc"
